@@ -7,7 +7,11 @@ authors = [
     { name = "Sayyed Faraz Ali", email = "farazalisayyed2728@gmail.com" }
 ]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "groq",
+    "python-dotenv",
+    "tavily-python",
+]
 
 [project.scripts]
 agents = "agents:main"
