@@ -10,6 +10,7 @@ resolution-markers = [
 members = [
     "agents",
     "day18",
+    "miniproject",
     "week4",
 ]
 
@@ -482,6 +483,17 @@ sdist = { url = "https://files.pythonhosted.org/packages/03/46/3904adfe4d30a4f20
 wheels = [
     { url = "https://files.pythonhosted.org/packages/07/5d/f1495073267c26f4e5f4c826de288ece92fe906137f04eb64d207f49dd8b/langsmith-0.16.3-py3-none-any.whl", hash = "sha256:2df8fa8250733a449081896f239f071f6c861a59e7c904cfd5e74ca738f2778c", size = 1046941, upload-time = "2026-11-29T17:51:48.361Z" },
 ]
+
+[[package]]
+name = "miniproject"
+version = "0.1.0"
+source = { editable = "miniproject" }
+dependencies = [
+    { name = "langgraph" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "langgraph", specifier = ">=1.2.24" }]
 
 [[package]]
 name = "orjson"
