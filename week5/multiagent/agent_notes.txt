@@ -1,0 +1,12 @@
+search helper response: **Two longest rivers in India (by length within the country)**  
+
+| Rank | River | Length in India |
+|------|-------|-----------------|
+| 1 | **Ganga (Ganges)** | ≈ 2,525 km |
+| 2 | **Godavari** | ≈ 1,465 km |
+
+**Sources**  
+
+- *“Longest River In India 2022, With Important Facts”* – GKBooks.in, table shows Ganga 2,525 km and Godavari 1,465 km【0†L1-L8】.  
+- *“Top 30 Longest Rivers in India – Names, Photos & Key Facts”* – NamasteIndiaTrip.com, confirms Ganga as the longest and Godavari as the longest river flowing entirely within Indian territory (1,465 km)【0†L9-L13】.
+maths helper response: 25

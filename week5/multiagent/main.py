@@ -164,6 +164,7 @@ def ask_llm(
     tools: list | None = None,
     usage: TokenUsage | None = None,
     max_attempts: int = MAX_ATTEMPTS,
+    response_format: dict | None = None,
 ) -> tuple[str, list[dict] | None]:
     messages = [
         {"role": "system", "content": system_prompt},
@@ -174,6 +175,8 @@ def ask_llm(
         kwargs = {"model": GROQ_MODEL, "messages": messages}
         if tools:
             kwargs.update({"tools": tools, "tool_choice": "auto"})
+        if response_format:
+            kwargs["response_format"] = response_format
         response = groq.chat.completions.create(**kwargs)
         if usage:
             usage.add(response)
@@ -182,9 +185,16 @@ def ask_llm(
         messages.append(message)
 
         if not getattr(message, "tool_calls", None):
-            content = message.content
+            content = getattr(message, "content", None)
             if not content:
-                raise RuntimeError("The LLM returned an empty response.")
+                content = getattr(message, "reasoning", None)
+            if not content:
+                finish_reason = getattr(response.choices[0], "finish_reason", "unknown")
+                raise RuntimeError(
+                    "The LLM returned an empty response "
+                    f"(finish_reason={finish_reason}). "
+                    "The model may have stopped without visible content."
+                )
             return content, None
 
         tool_results = []
@@ -280,6 +290,10 @@ Read the original question and the notes. Either return JSON for one helper:
 or {"helper":"maths","task":"specific arithmetic expression"}
 or, when complete, {"helper":"final","answer":"clear final answer"}
 Use up to five delegation rounds. Do not invent search facts or calculation results.
+Any search or web-information work must be delegated to search.
+Any arithmetic must be delegated to maths.
+Do not answer search facts or calculations directly as final unless a helper result
+has already been recorded in the notes.
 """
 
 SEARCH_SYSTEM_PROMPT = """\
@@ -303,12 +317,52 @@ def ask_manager_llm(
         f"Original question:\n{question}\n\nNotes:\n{notes}",
         usage=usage,
     )[0]
+    stripped = content.strip()
+
     try:
-        decision = json.loads(content)
+        decision = json.loads(stripped)
         if isinstance(decision, dict) and decision.get("helper"):
             return decision
     except json.JSONDecodeError:
         pass
+
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(stripped):
+        if character != "{":
+            continue
+        try:
+            decision, _ = decoder.raw_decode(stripped[index:])
+            if isinstance(decision, dict) and decision.get("helper"):
+                return decision
+        except json.JSONDecodeError:
+            continue
+
+    arithmetic_markers = ("+", "-", "*", "/", "%", "calculate", "how much", "cost")
+    has_arithmetic = any(marker in question.lower() for marker in arithmetic_markers)
+    search_markers = (
+        "name",
+        "river",
+        "search",
+        "current",
+        "latest",
+        "price",
+        "fact",
+        "india",
+    )
+    has_search_request = any(marker in question.lower() for marker in search_markers)
+
+    if not notes and has_search_request:
+        return {"helper": "search", "task": question}
+    if not notes and has_arithmetic:
+        return {"helper": "maths", "task": question}
+    if notes and has_arithmetic:
+        return {"helper": "maths", "task": question}
+    if notes:
+        return {
+            "helper": "final",
+            "answer": f"{notes.strip()}\n\n{stripped}".strip(),
+        }
+
     return {"helper": "final", "answer": content}
 
 
@@ -338,6 +392,41 @@ def run_multi_agent(question: str, max_attempts: int = MAX_ATTEMPTS) -> AgentRes
     for attempt in range(1, max_attempts + 1):
         decision = ask_manager_llm(question, notes, usage)
         helper = decision.get("helper")
+
+        lower_question = question.lower()
+        search_markers = (
+            "river",
+            "country",
+            "name",
+            "search",
+            "current",
+            "latest",
+            "price",
+            "fact",
+            "india",
+        )
+        arithmetic_markers = ("+", "-", "*", "/", "%", "calculate", "how much", "cost")
+        has_search_request = any(marker in lower_question for marker in search_markers)
+        has_arithmetic = any(marker in lower_question for marker in arithmetic_markers)
+
+        if helper == "final" and not notes and has_search_request:
+            helper = "search"
+            decision = {
+                "helper": "search",
+                "task": question,
+            }
+        elif helper == "final" and not notes and has_arithmetic:
+            helper = "maths"
+            decision = {
+                "helper": "maths",
+                "task": question,
+            }
+        elif helper == "final" and notes and has_arithmetic and "maths helper response" not in notes:
+            helper = "maths"
+            decision = {
+                "helper": "maths",
+                "task": question,
+            }
 
         if helper == "final":
             answer = str(decision.get("answer", "")).strip()
