@@ -69,4 +69,15 @@ llm should understant whether it has to give a retry or issue apology by reading
 in the end there should be final result whether order was completed or not.
 
 
-Write the code and ask if there are any open question from your side then ask i will give you some test scnarios to test later on 
+Write the code and ask if there are any open question from your side then ask i will give you some test scnarios to test later on.
+
+TC1:
+a user ask unrelated question then he places a order which is partial then he reject the partial and want to order again 
+again he orders a dish which is not available expected end due to order retry .
+
+TC2 :
+user place a order which can be available cook makes it fails once cooks again success serve fails once cook retries success serve does success overall success.
+
+TC3 :
+user order partial 
+does not want partial order again fully available cook makes it fails make again success serve fails cook retries success serve fails again cook does not retry due to cook retry exhause overall fail

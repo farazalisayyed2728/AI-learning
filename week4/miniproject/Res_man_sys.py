@@ -1,260 +1,374 @@
-from typing import TypedDict
-from groq import Groq
-from dotenv import load_dotenv
+import random
+import re
+import json
 import os
 from pathlib import Path
-import json
+from typing import Annotated, Callable, Literal, Optional, TypedDict
 
-from time import time
-
-# Customer-wise invalid attempts
-invalid_attempts = {}
-
-# Customer-wise blocked time
-blocked_until = {}
-
-MAX_ATTEMPTS = 3
-BLOCK_DURATION = 10 * 60  # 10 minutes
-
-# =========================
-# ENVIRONMENT SETUP
-# =========================
+from dotenv import load_dotenv
+from groq import APIError, Groq
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 
 load_dotenv(Path(__file__).resolve().with_name(".env"))
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
-groq_api_key = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = "openai/gpt-oss-20b"
 
-
-# =========================
-# LANGGRAPH STATE
-# =========================
-
-class State(TypedDict):
-    number: int
-
-
-# =========================
-# RESTAURANT MENU
-# =========================
 
 menu = {
-    1: {
-        "Dish": "Biryani",
-        "Price": 500,
-        "remain_Quantity": 4
-    },
-    2: {
-        "Dish": "Pizza",
-        "Price": 350,
-        "remain_Quantity": 10
-    },
-    3: {
-        "Dish": "Burger",
-        "Price": 150,
-        "remain_Quantity": 15
-    },
-    4: {
-        "Dish": "Paneer Tikka",
-        "Price": 250,
-        "remain_Quantity": 8
-    },
-    5: {
-        "Dish": "Cold Coffee",
-        "Price": 120,
-        "remain_Quantity": 12
-    }
+    1: {"Dish": "Biryani", "Price": 500, "remain_Quantity": 4},
+    2: {"Dish": "Pizza", "Price": 350, "remain_Quantity": 10},
+    3: {"Dish": "Burger", "Price": 150, "remain_Quantity": 15},
+    4: {"Dish": "Paneer Tikka", "Price": 250, "remain_Quantity": 8},
+    5: {"Dish": "Cold Coffee", "Price": 120, "remain_Quantity": 12},
 }
 
 
-# =========================
-# RESTAURANT FUNCTIONS
-# =========================
+class State(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]
+    dish_name: Optional[str]
+    required_quantity: int
+    available_quantity: int
+    status: str
+    retry_attempts: int
+    cook_retry_attempts: int
+    serve_retry_attempts: int
+    final_result: str
+    user_decision: Optional[Literal["confirm_partial", "new_order", "cancel"]]
+
 
 def get_menu():
-    """Return the restaurant menu."""
-
     return menu
 
 
-def take_order(
-    customer_id: str = "guest",
-    dish_number: int = None,
-    quantity: int = 1,
-    dish_name: str = None
-):
-    """Place a restaurant order and update stock."""
-
-    # Check if customer is blocked
-    current_time = time()
-
-    if customer_id in blocked_until:
-
-        if current_time < blocked_until[customer_id]:
-
-            remaining_time = int(
-                blocked_until[customer_id] - current_time
+def extract_order(text: str) -> tuple[Optional[str], int]:
+    api_key = os.getenv("GROQ_API_KEY")
+    if api_key:
+        try:
+            client = Groq(api_key=api_key)
+            menu_names = [item["Dish"] for item in menu.values()]
+            response = client.chat.completions.create(
+                model="openai/gpt-oss-20b",
+                temperature=0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Extract one restaurant dish order from the user. "
+                            f"Allowed dish names: {menu_names}. "
+                            'Return JSON exactly like {"dish_name":"Pizza","quantity":2}. '
+                            'If the text is unrelated or no dish is mentioned, '
+                            'return {"dish_name":null,"quantity":0}. '
+                            "Use an integer quantity; default to 1 only when a dish "
+                            "is clearly mentioned and no quantity is given."
+                        ),
+                    },
+                    {"role": "user", "content": text},
+                ],
             )
+            payload = json.loads(response.choices[0].message.content or "{}")
+            raw_dish = payload.get("dish_name")
+            raw_quantity = payload.get("quantity")
+            dish_name = next(
+                (
+                    item["Dish"]
+                    for item in menu.values()
+                    if item["Dish"].lower() == str(raw_dish).lower()
+                ),
+                None,
+            )
+            try:
+                quantity = int(raw_quantity) if raw_quantity is not None else 0
+            except (TypeError, ValueError):
+                quantity = 0
+            return dish_name, max(quantity, 0)
+        except (APIError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            pass
 
-            minutes = remaining_time // 60
-            seconds = remaining_time % 60
+    lowered = text.lower()
+    dish_name = None
+    for item in menu.values():
+        if item["Dish"].lower() in lowered:
+            dish_name = item["Dish"]
+            break
 
-            return {
-                "status": "blocked",
-                "message": (
-                    f"You are blocked. Try again after "
-                    f"{minutes} minutes and {seconds} seconds."
-                )
-            }
+    quantity_match = re.search(r"\b(\d+)\b", text)
+    quantity = int(quantity_match.group(1)) if quantity_match else 1
+    return dish_name, max(quantity, 0)
 
-        # Block expired
-        del blocked_until[customer_id]
-        invalid_attempts[customer_id] = 0
 
-    # Find dish using dish number or dish name
-    dish = None
+def llm_order_node(state: State) -> dict:
+    latest = state["messages"][-1].content if state.get("messages") else ""
+    text = str(latest)
+    dish_name, quantity = extract_order(text)
 
-    if dish_number is not None:
-
-        dish = menu.get(dish_number)
-
-    elif dish_name is not None:
-
-        for item in menu.values():
-
-            if item["Dish"].lower() == dish_name.lower():
-                dish = item
-                break
-
-    # Invalid dish handling
-    if dish is None:
-
-        return check_invalid_order(
-            customer_id,
-            dish_name or str(dish_number)
+    if dish_name is None:
+        retry_attempts = max(state.get("retry_attempts", 3) - 1, 0)
+        message = (
+            "I am a restaurant food-ordering assistant, not a general-purpose "
+            "assistant. Please enter a dish from our menu and a quantity."
         )
-
-    # Validate quantity
-    if quantity <= 0:
+        if retry_attempts == 0:
+            message += " No order attempts remain."
+            final_result = "NOT_COMPLETED"
+            status = "ORDER_ATTEMPTS_EXHAUSTED"
+        else:
+            final_result = "PENDING"
+            status = "WAITING_FOR_NEW_ORDER"
         return {
-            "status": "error",
-            "message": "Quantity must be greater than zero."
+            "messages": [AIMessage(content=message)],
+            "status": status,
+            "retry_attempts": retry_attempts,
+            "final_result": final_result,
         }
-
-    # Check stock
-    if quantity > dish["remain_Quantity"]:
-
-        return {
-            "status": "error",
-            "message": (
-                f"Only {dish['remain_Quantity']} "
-                f"{dish['Dish']} available."
-            )
-        }
-
-    # Update stock
-    dish["remain_Quantity"] -= quantity
-
-    total_price = dish["Price"] * quantity
 
     return {
-        "status": "success",
-        "Dish": dish["Dish"],
-        "Price": dish["Price"],
-        "Quantity": quantity,
-        "Total": total_price,
-        "Remaining_Quantity": dish["remain_Quantity"]
+        "messages": [AIMessage(content=f"I understood: {quantity} x {dish_name}.")],
+        "dish_name": dish_name,
+        "required_quantity": quantity,
+        "status": "EXTRACTED",
+        "retry_attempts": state.get("retry_attempts", 3),
     }
+
+
+def order_confirm_node(state: State) -> dict:
+    dish_name = state.get("dish_name")
+    required_quantity = state.get("required_quantity", 0)
+    dish = next(
+        (item for item in menu.values() if item["Dish"].lower() == str(dish_name).lower()),
+        None,
+    )
+
+    available_quantity = int(dish["remain_Quantity"]) if dish else 0
+    if dish is None or available_quantity == 0 or required_quantity <= 0:
+        status = "NOT_AVAILABLE"
+        message = f"Sorry, {dish_name or 'that dish'} is not available."
+        final_result = "PENDING" if state.get("retry_attempts", 3) > 1 else "NOT_COMPLETED"
+    elif required_quantity <= available_quantity:
+        status = "CONFIRM"
+        message = f"{dish_name} is fully available."
+        final_result = "PENDING"
+    else:
+        status = "PARTIAL"
+        message = (
+            f"Only {available_quantity} x {dish_name} is available. "
+            "Reply 'confirm partial' or 'new order'."
+        )
+        final_result = "PENDING"
+
+    return {
+        "available_quantity": available_quantity,
+        "status": status,
+        "final_result": final_result,
+        "messages": [AIMessage(content=message)],
+    }
+
+
+def user_decision_node(state: State) -> dict:
+    decision = state.get("user_decision")
+    if decision == "confirm_partial":
+        required_quantity = state["available_quantity"]
+        return {
+            "required_quantity": required_quantity,
+            "status": "CONFIRM",
+            "messages": [AIMessage(content=f"Confirmed: {required_quantity} x {state['dish_name']}.")],
+        }
+
+    remaining = max(state.get("retry_attempts", 3) - 1, 0)
+    if remaining == 0:
+        return {
+            "status": "ORDER_ATTEMPTS_EXHAUSTED",
+            "retry_attempts": 0,
+            "final_result": "NOT_COMPLETED",
+            "messages": [AIMessage(content="No order attempts remain. I am sorry.")],
+        }
+    return {
+        "status": "WAITING_FOR_NEW_ORDER",
+        "retry_attempts": remaining,
+        "final_result": "PENDING",
+        "messages": [AIMessage(content="Please place a new order.")],
+    }
+
+
+def route_after_confirm(state: State) -> str:
+    if state["status"] == "CONFIRM":
+        return "cook"
+    if state["status"] in {"PARTIAL", "NOT_AVAILABLE"}:
+        return "user_decision"
+    return "end"
+
+
+def route_after_llm(state: State) -> str:
+    if state["status"] in {"WAITING_FOR_NEW_ORDER", "ORDER_ATTEMPTS_EXHAUSTED"}:
+        return "end"
+    return "order_confirm"
+
+
+def route_after_user(state: State) -> str:
+    if state["status"] == "CONFIRM":
+        return "cook"
+    return "end"
+
+
+def build_graph(
+    cook_random: Callable[[], float] = random.random,
+    serve_random: Callable[[], float] = random.random,
+):
+    def cook_node(state: State) -> dict:
+        succeeded = cook_random() >= 0.40
+        if succeeded:
+            return {
+                "status": "READY",
+                "messages": [AIMessage(content="Cooking completed.")],
+            }
+
+        remaining = max(state.get("cook_retry_attempts", 2) - 1, 0)
+        if remaining == 0:
+            return {
+                "status": "COOK_FAILED",
+                "cook_retry_attempts": 0,
+                "final_result": "NOT_COMPLETED",
+                "messages": [AIMessage(content="I am sorry. Cooking failed and no retry remains.")],
+            }
+        return {
+            "status": "COOK_RETRY",
+            "cook_retry_attempts": remaining,
+            "messages": [AIMessage(content="Cooking failed. Retrying once.")],
+        }
+
+    def route_after_cook(state: State) -> str:
+        if state["status"] == "READY":
+            return "serve"
+        if state["status"] == "COOK_RETRY":
+            return "cook"
+        return "end"
+
+    def serve_node(state: State) -> dict:
+        if serve_random() < 0.40:
+            remaining = max(state.get("serve_retry_attempts", 2) - 1, 0)
+            if remaining == 0:
+                return {
+                    "status": "SERVE_FAILED",
+                    "serve_retry_attempts": 0,
+                    "final_result": "NOT_COMPLETED",
+                    "messages": [AIMessage(content="I am sorry. Serving failed and no retry remains.")],
+                }
+            return {
+                "status": "COOK_RETRY_AFTER_SERVE",
+                "serve_retry_attempts": remaining,
+                "messages": [AIMessage(content="Serving failed. The cook will retry, then we will serve again.")],
+            }
+
+        dish_name = state.get("dish_name")
+        quantity = state.get("required_quantity", 0)
+        dish = next(
+            (item for item in menu.values() if item["Dish"].lower() == str(dish_name).lower()),
+            None,
+        )
+        if dish:
+            dish["remain_Quantity"] = max(dish["remain_Quantity"] - quantity, 0)
+
+        return {
+            "status": "COMPLETE",
+            "final_result": "COMPLETED",
+            "messages": [AIMessage(content="Your order is complete.")],
+        }
+
+    def route_after_serve(state: State) -> str:
+        if state["status"] == "COMPLETE":
+            return "end"
+        if state["status"] == "COOK_RETRY_AFTER_SERVE":
+            return "cook"
+        return "end"
+
+    graph = StateGraph(State)
+    graph.add_node("llm_order", llm_order_node)
+    graph.add_node("order_confirm", order_confirm_node)
+    graph.add_node("user_decision", user_decision_node)
+    graph.add_node("cook", cook_node)
+    graph.add_node("serve", serve_node)
+
+    graph.add_edge(START, "llm_order")
+    graph.add_conditional_edges(
+        "llm_order",
+        route_after_llm,
+        {"order_confirm": "order_confirm", "end": END},
+    )
+    graph.add_conditional_edges(
+        "order_confirm",
+        route_after_confirm,
+        {"cook": "cook", "user_decision": "user_decision", "end": END},
+    )
+    graph.add_conditional_edges(
+        "user_decision",
+        route_after_user,
+        {"cook": "cook", "end": END},
+    )
+    graph.add_conditional_edges(
+        "cook",
+        route_after_cook,
+        {"serve": "serve", "cook": "cook", "end": END},
+    )
+    graph.add_conditional_edges(
+        "serve",
+        route_after_serve,
+        {"cook": "cook", "end": END},
+    )
+    return graph.compile()
+
+
+def run_order(
+    text: str,
+    user_decision: Optional[Literal["confirm_partial", "new_order", "cancel"]] = None,
+    cook_results: Optional[list[bool]] = None,
+    serve_results: Optional[list[bool]] = None,
+    initial_state: Optional[State] = None,
+) -> dict:
+    cook_values = iter([1.0 if success else 0.0 for success in (cook_results or [True])])
+    serve_values = iter([1.0 if success else 0.0 for success in (serve_results or [True])])
+
+    def cook_random():
+        return next(cook_values, 1.0)
+
+    def serve_random():
+        return next(serve_values, 1.0)
+
+    app = build_graph(cook_random=cook_random, serve_random=serve_random)
+    state: State = dict(initial_state or {})
+    state.update(
+        {
+            "messages": list(state.get("messages", [])) + [HumanMessage(content=text)],
+            "status": "START" if initial_state is None else state.get("status", "START"),
+            "retry_attempts": state.get("retry_attempts", 3),
+            "cook_retry_attempts": state.get("cook_retry_attempts", 2),
+            "serve_retry_attempts": state.get("serve_retry_attempts", 2),
+            "final_result": state.get("final_result", "PENDING"),
+            "user_decision": user_decision,
+        }
+    )
+    return app.invoke(state)
+
+
+def take_order(dish_name: str, quantity: int = 1) -> dict:
+    return run_order(f"I want {quantity} {dish_name}")
 
 
 def calculate_bill(dish_number: int, quantity: int):
-    """Calculate the total bill for a menu item."""
-
-    if dish_number not in menu:
+    dish = menu.get(dish_number)
+    if dish is None:
         return "Invalid dish number."
-
     if quantity <= 0:
         return "Quantity must be greater than zero."
-
-    dish = menu[dish_number]
-
-    total = dish["Price"] * quantity
-
     return {
         "Dish": dish["Dish"],
         "Price": dish["Price"],
         "Quantity": quantity,
-        "Total_Bill": total
+        "Total_Bill": dish["Price"] * quantity,
     }
 
-
-
-def check_invalid_order(customer_id: str, dish_name: str):
-
-    current_time = time()
-
-    # Check if customer is currently blocked
-    if customer_id in blocked_until:
-
-        if current_time < blocked_until[customer_id]:
-
-            remaining_time = int(
-                blocked_until[customer_id] - current_time
-            )
-
-            remaining_minutes = remaining_time // 60
-            remaining_seconds = remaining_time % 60
-
-            return {
-                "status": "blocked",
-                "message": (
-                    f"Invalid orders are blocked. "
-                    f"Try again after {remaining_minutes} minutes "
-                    f"and {remaining_seconds} seconds."
-                )
-            }
-
-        else:
-            # Block expired
-            del blocked_until[customer_id]
-            invalid_attempts[customer_id] = 0
-
-    # Increase invalid attempt count
-    invalid_attempts[customer_id] = (
-        invalid_attempts.get(customer_id, 0) + 1
-    )
-
-    attempts = invalid_attempts[customer_id]
-
-    # Block after 3 invalid attempts
-    if attempts >= MAX_ATTEMPTS:
-
-        blocked_until[customer_id] = (
-            current_time + BLOCK_DURATION
-        )
-
-        return {
-            "status": "blocked",
-            "message": (
-                "You have made 3 invalid order attempts. "
-                "Invalid orders are blocked for 10 minutes."
-            )
-        }
-
-    remaining_attempts = MAX_ATTEMPTS - attempts
-
-    return {
-        "status": "invalid",
-        "message": (
-            f"'{dish_name}' is not available on our menu. "
-            f"You have {remaining_attempts} attempts remaining."
-        )
-    }
-
-
-# =========================
-# AVAILABLE TOOLS
-# =========================
 
 AVAILABLE_TOOLS = {
     "get_menu": get_menu,
@@ -263,120 +377,32 @@ AVAILABLE_TOOLS = {
 }
 
 
-# =========================
-# GROQ TOOL DEFINITIONS
-# =========================
-
-tools = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_menu",
-            "description": (
-                "Get the restaurant menu with dish names, prices, "
-                "and available quantities."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-        }
-    },
-
-    {
-        "type": "function",
-        "function": {
-            "name": "take_order",
-            "description": (
-                "Place a customer order by selecting a dish number "
-                "and specifying the quantity. Check availability "
-                "and update the remaining stock."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "dish_number": {
-                        "type": "integer",
-                        "description": "Menu item number from 1 to 5."
-                    },
-                    "quantity": {
-                        "type": "integer",
-                        "description": (
-                            "Number of dishes the customer wants to order."
-                        )
-                    }
-                },
-                "required": [
-                    "dish_number",
-                    "quantity"
-                ]
-            }
-        }
-    },
-
-    {
-        "type": "function",
-        "function": {
-            "name": "calculate_bill",
-            "description": (
-                "Calculate the total bill for a dish using its price "
-                "and the requested quantity."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "dish_number": {
-                        "type": "integer",
-                        "description": "Menu item number from 1 to 5."
-                    },
-                    "quantity": {
-                        "type": "integer",
-                        "description": "Quantity of the dish."
-                    }
-                },
-                "required": [
-                    "dish_number",
-                    "quantity"
-                ]
-            }
-        }
-    }
-]
-
-
-# =========================
-# TEST RESTAURANT FUNCTIONS
-# =========================
-
 if __name__ == "__main__":
-
-    print("Welcome to our Restaurant!")
-    print("-" * 35)
-
+    print("Welcome to the Restaurant AI Ordering System")
+    print("Menu:")
     for number, item in menu.items():
         print(
             f"{number}. {item['Dish']} - "
-            f"₹{item['Price']} "
-            f"(Available: {item['remain_Quantity']})"
+            f"Rs. {item['Price']} (Available: {item['remain_Quantity']})"
         )
 
-    print("-" * 35)
+    print("\nType 'exit' to quit.")
+    while True:
+        text = input("You: ").strip()
+        if text.lower() in {"exit", "quit"}:
+            break
 
-    # Example: Order 2 Biryani
-    order_result = take_order(
-        dish_number=1,
-        quantity=2
-    )
-
-    print("\nOrder Result:")
-    print(order_result)
-
-    # Example: Calculate bill for 2 Biryani
-    bill_result = calculate_bill(
-        dish_number=1,
-        quantity=2
-    )
-
-    print("\nBill:")
-    print(bill_result)
+        result = run_order(text)
+        print(f"Assistant: {result['messages'][-1].content}")
+        if result["status"] in {"PARTIAL", "NOT_AVAILABLE"}:
+            if result["status"] == "PARTIAL":
+                choice = input("Choice (confirm partial/new order/cancel): ").strip().lower()
+                decision = (
+                    "confirm_partial"
+                    if choice == "confirm partial"
+                    else "new_order"
+                    if choice == "new order"
+                    else "cancel"
+                )
+                retry_result = run_order(text, user_decision=decision)
+                print(f"Assistant: {retry_result['messages'][-1].content}")
