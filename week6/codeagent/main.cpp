@@ -8,6 +8,11 @@ int sumTo(int number) {
     return total;
 }
 
+// Correct sum function that returns the total sum of numbers from 1 to number.
+int sum(int number) {
+    return sumTo(number);
+}
+
 int main() {
     int number;
     std::cout << "Enter a positive integer: ";
@@ -18,6 +23,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "Sum: " << sumTo(number) << '\n';
+    std::cout << "Sum: " << sum(number) << '\n';
     return 0;
 }

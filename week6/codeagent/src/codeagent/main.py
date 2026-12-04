@@ -9,11 +9,12 @@ from .agent import ask_llm_to_fix_bug
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 SOURCE_FILE = PROJECT_DIR / "main.cpp"
+load_dotenv(PROJECT_DIR / ".env")
 load_dotenv(PROJECT_DIR.parent.parent / ".env")
 
 
 def main() -> None:
-    print("C++ Coding Agent")
+    print("Groq C++ Coding Agent")
     print(f"Source file: {SOURCE_FILE}")
 
     api_key = os.getenv("GROQ_API_KEY")
