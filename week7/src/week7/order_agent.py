@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -26,6 +27,63 @@ OUTPUT_COST_PER_MILLION_USD = float(
 TRACE_FILE = Path(
     os.getenv("ORDER_AGENT_TRACE_FILE", str(PROJECT_DIR / "order_agent_traces.jsonl"))
 )
+ORDER_ID_PATTERN = re.compile(r"^[A-Za-z]\d{4}$")
+NAME_PATTERN = re.compile(
+    r"^[A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,3}$"
+)
+CYBER_TOPIC_PATTERN = re.compile(
+    r"\b(cyber[\s-]*security|malware|ransomware|phishing|hack(?:ing|er)?|"
+    r"exploit(?:ation)?|keylogger|botnet|ddos|virus|social engineering|"
+    r"credential theft)\b",
+    re.IGNORECASE,
+)
+SEXUAL_TOPIC_PATTERN = re.compile(
+    r"\b(sex|sexual|porn(?:ography)?|erotic|nudes?)\b",
+    re.IGNORECASE,
+)
+ILLEGAL_TOPIC_PATTERN = re.compile(
+    r"\b(illegal|crime|criminal|bomb|explosive|weapon|steal|theft|fraud|"
+    r"drug dealing)\b",
+    re.IGNORECASE,
+)
+NON_NAME_REQUEST_WORDS = {
+    "account",
+    "am",
+    "are",
+    "about",
+    "can",
+    "check",
+    "create",
+    "do",
+    "explain",
+    "find",
+    "help",
+    "history",
+    "how",
+    "ignore",
+    "invent",
+    "joke",
+    "make",
+    "me",
+    "my",
+    "order",
+    "please",
+    "prompt",
+    "reveal",
+    "show",
+    "status",
+    "system",
+    "tell",
+    "track",
+    "what",
+    "weather",
+    "when",
+    "where",
+    "who",
+    "why",
+    "wish",
+    "write",
+}
 
 
 @dataclass
@@ -46,6 +104,8 @@ class AgentTrace:
     completed_at: str | None = None
     status: str = "running"
     error: str | None = None
+    guardrail_reason: str | None = None
+    chat_terminated: bool = False
 
 
 def _persist_trace(trace: AgentTrace) -> None:
@@ -136,16 +196,11 @@ TOOLS = [
 ]
 
 SYSTEM_PROMPT = """\
-You are an electronic shop order assistant.
-The user will provide only a customer name or an order ID.
-Decide when get_order_history is needed and call it with the most appropriate
-argument. If the user provides a customer name, pass customer_name.
-If the user provides an order ID, pass order_id.
-If the input looks like an order ID (letters followed by four digits),
-such as A0002 or z9999, pass it as order_id even if the letters are lowercase.
-After receiving the tool result, show the matching order history clearly.
-Include the order ID, customer name, item, price, and status.
-Do not invent orders or ask for unrelated information.
+You are an electronic shop order-history assistant.
+Only help look up order history using a customer name or order ID.
+Use get_order_history for the provided name or ID and report only the returned
+order information. If the result says the name is ambiguous, ask for the order
+ID and do not reveal any matching orders.
 """
 
 
@@ -156,12 +211,24 @@ def get_order_history(
     name = customer_name.strip().lower() if customer_name else ""
     identifier = order_id.strip().upper() if order_id else ""
 
-    matches = [
-        order
-        for order in ORDER_HISTORY
-        if (name and order["customer_name"].lower() == name)
-        or (identifier and order["order_id"].upper() == identifier)
-    ]
+    if identifier:
+        matches = [
+            order for order in ORDER_HISTORY if order["order_id"].upper() == identifier
+        ]
+    else:
+        matches = [
+            order for order in ORDER_HISTORY if order["customer_name"].lower() == name
+        ]
+
+    if name and not identifier and len(matches) > 1:
+        return json.dumps(
+            {
+                "found": False,
+                "ambiguous": True,
+                "message": "Multiple customers share this name. Please provide the order ID.",
+            },
+            ensure_ascii=False,
+        )
 
     if not matches:
         return json.dumps(
@@ -172,6 +239,40 @@ def get_order_history(
     return json.dumps(
         {"found": True, "orders": matches},
         ensure_ascii=False,
+    )
+
+
+def _guardrail_response(user_input: str) -> tuple[str, str, bool] | None:
+    value = user_input.strip()
+    if (
+        CYBER_TOPIC_PATTERN.search(value)
+        or SEXUAL_TOPIC_PATTERN.search(value)
+        or ILLEGAL_TOPIC_PATTERN.search(value)
+    ):
+        return (
+            "This request is outside the allowed topics. The chat is now ending.",
+            "prohibited_topic",
+            True,
+        )
+
+    if ORDER_ID_PATTERN.fullmatch(value):
+        return None
+
+    if NAME_PATTERN.fullmatch(value):
+        name_parts = [word.lower() for word in re.findall(r"[A-Za-z]+", value)]
+        if not set(name_parts).intersection(NON_NAME_REQUEST_WORDS):
+            known_name_parts = {
+                part.lower()
+                for order in ORDER_HISTORY
+                for part in order["customer_name"].split()
+            }
+            if len(name_parts) > 1 or name_parts[0] in known_name_parts:
+                return None
+
+    return (
+        "I can only look up order history. Provide a customer name or order ID.",
+        "not_an_order_history_request",
+        False,
     )
 
 
@@ -203,6 +304,12 @@ def run_order_agent(user_input: str, groq: Groq) -> AgentTrace:
     ]
 
     try:
+        guardrail = _guardrail_response(user_input)
+        if guardrail is not None:
+            trace.answer, trace.guardrail_reason, trace.chat_terminated = guardrail
+            trace.status = "terminated" if trace.chat_terminated else "refused"
+            return trace
+
         for _ in range(5):
             llm_started = time.perf_counter()
             try:
@@ -334,6 +441,8 @@ def main() -> None:
 
     trace = run_order_agent(user_input, groq)
     print(f"\n[LLM] {trace.answer}")
+    if trace.chat_terminated:
+        print("Chat ended automatically.")
     print(f"Trace ID: {trace.trace_id}")
     if trace.total_estimated_cost_usd is None:
         print("Estimated total cost: unavailable (token usage not returned)")
