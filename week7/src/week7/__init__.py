@@ -1,2 +1,4 @@
 def main() -> None:
-    print("Hello from week7!")
+    from .order_agent import main as run
+
+    run()

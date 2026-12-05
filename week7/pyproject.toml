@@ -7,10 +7,13 @@ authors = [
     { name = "Sayyed Faraz Ali", email = "farazalisayyed2728@gmail.com" }
 ]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "groq>=0.31.0",
+    "python-dotenv>=1.1.0",
+]
 
 [project.scripts]
-week7 = "week7:main"
+week7 = "week7.order_agent:main"
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
