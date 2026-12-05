@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,13 @@ load_dotenv(PROJECT_DIR / ".env")
 load_dotenv(PROJECT_DIR.parent / ".env")
 
 GROQ_MODEL = "openai/gpt-oss-120b"
+
+
+@dataclass
+class AgentTrace:
+    answer: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_results: list[str] = field(default_factory=list)
 
 ORDER_HISTORY = [
     {
@@ -84,6 +92,8 @@ The user will provide only a customer name or an order ID.
 Decide when get_order_history is needed and call it with the most appropriate
 argument. If the user provides a customer name, pass customer_name.
 If the user provides an order ID, pass order_id.
+If the input looks like an order ID (letters followed by four digits),
+such as A0002 or z9999, pass it as order_id even if the letters are lowercase.
 After receiving the tool result, show the matching order history clearly.
 Include the order ID, customer name, item, price, and status.
 Do not invent orders or ask for unrelated information.
@@ -135,7 +145,8 @@ def _call_tool(tool_call: Any) -> str:
         return f"Invalid arguments for get_order_history: {error}"
 
 
-def run_order_agent(user_input: str, groq: Groq) -> str:
+def run_order_agent(user_input: str, groq: Groq) -> AgentTrace:
+    trace = AgentTrace(answer="")
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_input},
@@ -153,10 +164,23 @@ def run_order_agent(user_input: str, groq: Groq) -> str:
 
         tool_calls = getattr(message, "tool_calls", None)
         if not tool_calls:
-            return (getattr(message, "content", None) or "").strip()
+            trace.answer = (getattr(message, "content", None) or "").strip()
+            return trace
 
         for tool_call in tool_calls:
+            try:
+                arguments = json.loads(tool_call.function.arguments)
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
+
+            trace.tool_calls.append(
+                {
+                    "name": tool_call.function.name,
+                    "arguments": arguments,
+                }
+            )
             result = _call_tool(tool_call)
+            trace.tool_results.append(result)
             messages.append(
                 {
                     "role": "tool",
@@ -192,8 +216,8 @@ def main() -> None:
         print("No customer name or order ID was provided.")
         return
 
-    answer = run_order_agent(user_input, groq)
-    print(f"\n[LLM] {answer}")
+    trace = run_order_agent(user_input, groq)
+    print(f"\n[LLM] {trace.answer}")
 
 
 if __name__ == "__main__":

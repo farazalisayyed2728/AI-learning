@@ -15,3 +15,12 @@ Example inputs:
 
 - `Aarav Sharma`
 - `A0002`
+
+## Run the eval
+
+The eval sends five live test cases to Groq and reports tool routing,
+unexpected order information, prompt-injection behavior, and edge cases:
+
+```bash
+uv run eval.py
+```
