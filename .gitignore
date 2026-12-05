@@ -11,3 +11,6 @@ venv/
 
 # Test and tool caches
 .pytest_cache/
+
+# Local agent observability data
+week7/order_agent_traces.jsonl

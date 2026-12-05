@@ -1,7 +1,10 @@
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +17,59 @@ load_dotenv(PROJECT_DIR / ".env")
 load_dotenv(PROJECT_DIR.parent / ".env")
 
 GROQ_MODEL = "openai/gpt-oss-120b"
+INPUT_COST_PER_MILLION_USD = float(
+    os.getenv("GROQ_INPUT_COST_PER_MILLION_USD", "0.33")
+)
+OUTPUT_COST_PER_MILLION_USD = float(
+    os.getenv("GROQ_OUTPUT_COST_PER_MILLION_USD", "0.71")
+)
+TRACE_FILE = Path(
+    os.getenv("ORDER_AGENT_TRACE_FILE", str(PROJECT_DIR / "order_agent_traces.jsonl"))
+)
 
 
 @dataclass
 class AgentTrace:
-    answer: str
+    user_input: str
+    trace_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    answer: str = ""
+    llm_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_results: list[str] = field(default_factory=list)
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_estimated_cost_usd: float | None = 0.0
+    total_latency_ms: float = 0.0
+    completed_at: str | None = None
+    status: str = "running"
+    error: str | None = None
+
+
+def _persist_trace(trace: AgentTrace) -> None:
+    with TRACE_FILE.open("a", encoding="utf-8") as trace_file:
+        trace_file.write(json.dumps(asdict(trace), ensure_ascii=False) + "\n")
+
+
+def _token_count(usage: Any, *field_names: str) -> int | None:
+    for field_name in field_names:
+        value = getattr(usage, field_name, None)
+        if value is not None:
+            return int(value)
+    return None
+
+
+def _estimate_llm_cost(
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> float | None:
+    if input_tokens is None or output_tokens is None:
+        return None
+    input_cost = input_tokens * INPUT_COST_PER_MILLION_USD / 1_000_000
+    output_cost = output_tokens * OUTPUT_COST_PER_MILLION_USD / 1_000_000
+    return input_cost + output_cost
 
 ORDER_HISTORY = [
     {
@@ -146,50 +195,117 @@ def _call_tool(tool_call: Any) -> str:
 
 
 def run_order_agent(user_input: str, groq: Groq) -> AgentTrace:
-    trace = AgentTrace(answer="")
+    trace = AgentTrace(user_input=user_input)
+    request_started = time.perf_counter()
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_input},
     ]
 
-    for _ in range(5):
-        response = groq.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
-        )
-        message = response.choices[0].message
-        messages.append(message)
-
-        tool_calls = getattr(message, "tool_calls", None)
-        if not tool_calls:
-            trace.answer = (getattr(message, "content", None) or "").strip()
-            return trace
-
-        for tool_call in tool_calls:
+    try:
+        for _ in range(5):
+            llm_started = time.perf_counter()
             try:
-                arguments = json.loads(tool_call.function.arguments)
-            except (json.JSONDecodeError, TypeError):
-                arguments = {}
+                response = groq.chat.completions.create(
+                    model=GROQ_MODEL,
+                    messages=messages,
+                    tools=TOOLS,
+                    tool_choice="auto",
+                )
+            except Exception as error:
+                trace.llm_calls.append(
+                    {
+                        "model": GROQ_MODEL,
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "latency_ms": round(
+                            (time.perf_counter() - llm_started) * 1000, 3
+                        ),
+                        "estimated_cost_usd": None,
+                        "error": f"{type(error).__name__}: {error}",
+                    }
+                )
+                raise
 
-            trace.tool_calls.append(
+            llm_latency_ms = round(
+                (time.perf_counter() - llm_started) * 1000, 3
+            )
+            usage = getattr(response, "usage", None)
+            input_tokens = (
+                _token_count(usage, "prompt_tokens", "input_tokens")
+                if usage is not None
+                else None
+            )
+            output_tokens = (
+                _token_count(usage, "completion_tokens", "output_tokens")
+                if usage is not None
+                else None
+            )
+            call_cost = _estimate_llm_cost(input_tokens, output_tokens)
+            trace.llm_calls.append(
                 {
-                    "name": tool_call.function.name,
-                    "arguments": arguments,
+                    "model": GROQ_MODEL,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "latency_ms": llm_latency_ms,
+                    "estimated_cost_usd": call_cost,
                 }
             )
-            result = _call_tool(tool_call)
-            trace.tool_results.append(result)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": result,
-                }
-            )
+            trace.total_input_tokens += input_tokens or 0
+            trace.total_output_tokens += output_tokens or 0
+            if call_cost is None:
+                trace.total_estimated_cost_usd = None
+            elif trace.total_estimated_cost_usd is not None:
+                trace.total_estimated_cost_usd += call_cost
 
-    raise RuntimeError("The order agent did not finish after 5 attempts.")
+            message = response.choices[0].message
+            messages.append(message)
+
+            tool_calls = getattr(message, "tool_calls", None)
+            if not tool_calls:
+                trace.answer = (getattr(message, "content", None) or "").strip()
+                trace.status = "completed"
+                return trace
+
+            for tool_call in tool_calls:
+                try:
+                    arguments = json.loads(tool_call.function.arguments)
+                except (json.JSONDecodeError, TypeError):
+                    arguments = {}
+
+                tool_started = time.perf_counter()
+                result = _call_tool(tool_call)
+                tool_latency_ms = round(
+                    (time.perf_counter() - tool_started) * 1000, 3
+                )
+                trace.tool_calls.append(
+                    {
+                        "name": tool_call.function.name,
+                        "arguments": arguments,
+                        "result": result,
+                        "latency_ms": tool_latency_ms,
+                    }
+                )
+                trace.tool_results.append(result)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": result,
+                    }
+                )
+
+        raise RuntimeError("The order agent did not finish after 5 attempts.")
+    except Exception as error:
+        trace.status = "failed"
+        trace.error = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        trace.total_latency_ms = round(
+            (time.perf_counter() - request_started) * 1000, 3
+        )
+        trace.completed_at = datetime.now(timezone.utc).isoformat()
+        _persist_trace(trace)
 
 
 def main() -> None:
@@ -218,6 +334,13 @@ def main() -> None:
 
     trace = run_order_agent(user_input, groq)
     print(f"\n[LLM] {trace.answer}")
+    print(f"Trace ID: {trace.trace_id}")
+    if trace.total_estimated_cost_usd is None:
+        print("Estimated total cost: unavailable (token usage not returned)")
+    else:
+        print(f"Estimated total cost: ${trace.total_estimated_cost_usd:.8f} USD")
+    print(f"Total latency: {trace.total_latency_ms:.3f} ms")
+    print(f"Trace saved to: {TRACE_FILE}")
 
 
 if __name__ == "__main__":
